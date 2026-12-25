@@ -4,6 +4,7 @@
 #include <Geode/modify/PlayerObject.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <random>
@@ -28,16 +29,16 @@ enum class GamemodeType {
 
 struct GameplayProfile {
     int64_t totalClicks = 0;
-    double avgCps = 3.2;
+    double avgCps = 3.4;
     double avgHoldMs = 140.0;
     double skillScore = 4.5; // 1.0 (Easy) -> 10.0 (Extreme)
-    std::array<double, 8> modeWeights = {1.5, 1.2, 1.0, 0.9, 1.1, 0.8, 0.9, 0.8};
+    std::array<double, 8> modeWeights = {1.5, 1.2, 1.1, 1.0, 1.2, 0.9, 1.0, 0.9};
 
     static GameplayProfile load() {
         auto* mod = Mod::get();
         GameplayProfile p;
         p.totalClicks = mod->getSavedValue<int64_t>("gp-total-clicks", 0);
-        p.avgCps = mod->getSavedValue<double>("gp-avg-cps", 3.2);
+        p.avgCps = mod->getSavedValue<double>("gp-avg-cps", 3.4);
         p.avgHoldMs = mod->getSavedValue<double>("gp-avg-hold", 140.0);
         p.skillScore = mod->getSavedValue<double>("gp-skill-score", 4.5);
         for (size_t i = 0; i < 8; ++i) {
@@ -103,6 +104,47 @@ GamemodeType detectPlayerMode(PlayerObject* p) {
     return GamemodeType::Cube;
 }
 
+struct LibrarySongEntry {
+    int songID = 0;
+    std::string title;
+    std::string artist;
+};
+
+std::vector<LibrarySongEntry> fetchInGameLibrarySongs(int currentSongID) {
+    std::vector<LibrarySongEntry> list;
+    auto* mdm = MusicDownloadManager::sharedState();
+    if (mdm) {
+        if (auto* downloaded = mdm->getDownloadedSongs()) {
+            for (auto* songObj : CCArrayExt<SongInfoObject*>(downloaded)) {
+                if (!songObj) continue;
+                LibrarySongEntry entry;
+                entry.songID = songObj->m_songID;
+                entry.title = std::string(songObj->m_songName);
+                entry.artist = std::string(songObj->m_artistName);
+                if (entry.title.empty()) entry.title = fmt::format("Song #{}", entry.songID);
+                if (entry.artist.empty()) entry.artist = "Music Library";
+                list.push_back(std::move(entry));
+            }
+        }
+    }
+
+    // Ensure the level's currently active custom/library song is always present in the list
+    if (currentSongID > 0) {
+        bool found = false;
+        for (const auto& s : list) {
+            if (s.songID == currentSongID) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            list.insert(list.begin(), {currentSongID, fmt::format("Current Song #{}", currentSongID), "In-Game Library"});
+        }
+    }
+
+    return list;
+}
+
 struct PlacedObject {
     int id;
     float x;
@@ -112,464 +154,441 @@ struct PlacedObject {
     int zOrder = 0;
 };
 
+struct SongBeatMap {
+    std::vector<float> beatTimesSec;
+    bool fromGuidelines = false;
+    int songID = 0;
+    int startSpeedIdx = 0;
+    int startModeIdx = 0;
+
+    static SongBeatMap extract(LevelEditorLayer* editorLayer, float fallbackBpm) {
+        SongBeatMap map;
+        if (editorLayer && editorLayer->m_levelSettings) {
+            auto* settings = editorLayer->m_levelSettings;
+            map.songID = settings->m_songID;
+            map.startSpeedIdx = static_cast<int>(settings->m_startSpeed);
+            map.startModeIdx = std::clamp(settings->m_startMode, 0, 7);
+
+            std::string raw = std::string(settings->m_guidelines);
+            if (!raw.empty()) {
+                std::stringstream ss(raw);
+                std::string token;
+                int idx = 0;
+                while (std::getline(ss, token, '~')) {
+                    if (idx % 2 == 0 && !token.empty()) {
+                        try {
+                            float t = std::stof(token);
+                            if (t >= 0.2f && t <= 600.f) {
+                                map.beatTimesSec.push_back(t);
+                            }
+                        } catch (...) {}
+                    }
+                    idx++;
+                }
+                std::sort(map.beatTimesSec.begin(), map.beatTimesSec.end());
+                map.beatTimesSec.erase(
+                    std::unique(map.beatTimesSec.begin(), map.beatTimesSec.end(), [](float a, float b) {
+                        return std::abs(a - b) < 0.08f;
+                    }),
+                    map.beatTimesSec.end()
+                );
+                if (map.beatTimesSec.size() >= 8) {
+                    map.fromGuidelines = true;
+                }
+            }
+        }
+
+        if (!map.fromGuidelines) {
+            map.beatTimesSec.clear();
+            float beatStep = 60.f / std::clamp(fallbackBpm, 80.f, 220.f);
+            for (float t = 0.8f; t <= 120.f; t += beatStep) {
+                map.beatTimesSec.push_back(t);
+            }
+        }
+        return map;
+    }
+};
+
 class LevelSynthesizer {
 public:
     struct Config {
         bool withDeco = true;
-        int lengthTier = 1;      // 0 = Short (~20s), 1 = Medium (~45s), 2 = Long (~80s)
+        int lengthTier = 1;      // 0 = Short (~22s), 1 = Medium (~48s), 2 = Long (~82s)
         int difficultyMode = 0;  // 0 = Auto (Profile), 1 = Chill, 2 = Demon
+        int bpmPreset = 0;       // 0 = Auto (128), 1 = 115, 2 = 128, 3 = 145, 4 = 174
+
+        // Selectable Hazard Categories
+        bool hazSpikes = true;
+        bool hazSaws = true;
+        bool hazGears = true;
+        bool hazFire = true;
+        bool hazThorns = true;
+        bool hazMonsters = true;
     };
 
-    static std::string generate(const GameplayProfile& profile, const Config& cfg) {
+    static float speedUnitsPerSec(int speedIdx) {
+        switch (speedIdx) {
+            case 1: return 251.16f; // 0.5x
+            case 0: return 311.58f; // 1x
+            case 2: return 387.42f; // 2x
+            case 3: return 468.00f; // 3x
+            case 4: return 576.00f; // 4x
+            default: return 311.58f;
+        }
+    }
+
+    static std::string generate(const GameplayProfile& profile, const Config& cfg, const SongBeatMap& beatMap) {
         std::random_device rd;
         std::mt19937 rng(rd());
+        std::uniform_real_distribution<double> unitDist(0.0, 1.0);
 
         double effectiveSkill = profile.skillScore;
-        if (cfg.difficultyMode == 1) effectiveSkill = 2.5;
-        else if (cfg.difficultyMode == 2) effectiveSkill = 8.5;
+        if (cfg.difficultyMode == 1) effectiveSkill = 2.4;
+        else if (cfg.difficultyMode == 2) effectiveSkill = 8.4;
 
-        double targetCps = std::clamp(profile.avgCps, 1.8, 7.5);
+        double targetCps = std::clamp(profile.avgCps, 2.0, 7.2);
         if (cfg.difficultyMode == 1) targetCps = std::min(targetCps, 2.8);
-        if (cfg.difficultyMode == 2) targetCps = std::max(targetCps, 5.2);
+        if (cfg.difficultyMode == 2) targetCps = std::max(targetCps, 5.0);
 
-        float targetDistance = (cfg.lengthTier == 0) ? 6200.f : (cfg.lengthTier == 1 ? 13500.f : 24000.f);
-        constexpr float speed1x = 311.58f; // GD 1x speed in units/sec
+        float targetDurationSec = (cfg.lengthTier == 0) ? 22.f : (cfg.lengthTier == 1 ? 48.f : 82.f);
         constexpr float grid = 30.f;
 
         std::vector<PlacedObject> objects;
-        objects.reserve(3000);
+        objects.reserve(2800);
 
         auto addObj = [&](int id, float x, float y, float rot = 0.f, float scale = 1.f, int z = 0) {
             objects.push_back({id, x, y, rot, scale, z});
         };
 
-        auto addPlatformSpan = [&](float startX, float endX, float topSurfaceY, bool addBottomCorners) {
-            float blockCenterY = topSurfaceY - 15.f;
+        // Collect enabled ground/surface hazard categories
+        // 0 = Spikes, 1 = Saws, 2 = Gears, 3 = Fire, 4 = Thorns, 5 = Monsters
+        std::vector<int> enabledSurfaceHazards;
+        if (cfg.hazSpikes) enabledSurfaceHazards.push_back(0);
+        if (cfg.hazSaws) enabledSurfaceHazards.push_back(1);
+        if (cfg.hazGears) enabledSurfaceHazards.push_back(2);
+        if (cfg.hazFire) enabledSurfaceHazards.push_back(3);
+        if (cfg.hazThorns) enabledSurfaceHazards.push_back(4);
+        if (cfg.hazMonsters) enabledSurfaceHazards.push_back(5);
+
+        // Collect enabled aerial/corridor hazard categories (Saws, Gears, Monsters, Spikes)
+        std::vector<int> enabledAirHazards;
+        if (cfg.hazSaws) enabledAirHazards.push_back(1);
+        if (cfg.hazGears) enabledAirHazards.push_back(2);
+        if (cfg.hazMonsters) enabledAirHazards.push_back(5);
+        if (cfg.hazSpikes) enabledAirHazards.push_back(0);
+
+        auto placeSurfaceHazard = [&](float hx, float surfaceY, bool inverted = false) {
+            if (enabledSurfaceHazards.empty()) return;
+            int choice = enabledSurfaceHazards[rng() % enabledSurfaceHazards.size()];
+            float dir = inverted ? -1.f : 1.f;
+            float baseRot = inverted ? 180.f : 0.f;
+
+            switch (choice) {
+                case 0: { // Spikes & Half-Spikes
+                    if (effectiveSkill < 4.0) {
+                        addObj(8, hx, surfaceY + 15.f * dir, baseRot, 1.f, 4);
+                    } else {
+                        addObj(8, hx - 12.f, surfaceY + 15.f * dir, baseRot, 1.f, 4);
+                        addObj(39, hx + 15.f, surfaceY + 15.f * dir, baseRot, 1.f, 4);
+                    }
+                    break;
+                }
+                case 1: { // Ground/Ceiling Sawblade
+                    int sawId = (effectiveSkill > 6.5) ? 89 : 98;
+                    addObj(sawId, hx, surfaceY + 6.f * dir, 0.f, 0.9f, 4);
+                    break;
+                }
+                case 2: { // Mechanical Gear
+                    int gearId = (effectiveSkill > 6.5) ? 1706 : 1707;
+                    addObj(gearId, hx, surfaceY + 6.f * dir, 0.f, 0.9f, 4);
+                    break;
+                }
+                case 3: { // Fire / Lava Pit Hazard
+                    addObj(678, hx - 15.f, surfaceY + 10.f * dir, baseRot, 1.f, 4);
+                    addObj(679, hx + 15.f, surfaceY + 10.f * dir, baseRot, 1.f, 4);
+                    break;
+                }
+                case 4: { // Low Thorns / Pit Spikes
+                    addObj(9, hx - 15.f, surfaceY + 15.f * dir, baseRot, 1.f, 4);
+                    addObj(103, hx + 15.f, surfaceY + 15.f * dir, baseRot, 1.f, 4);
+                    break;
+                }
+                case 5: { // Animated GD Monster Beast + Spike Teeth
+                    int monsterId = 1584 + static_cast<int>(rng() % 3);
+                    addObj(monsterId, hx, surfaceY + 18.f * dir, baseRot, 0.95f, 5);
+                    addObj(39, hx, surfaceY + 15.f * dir, baseRot, 0.85f, 4);
+                    break;
+                }
+            }
+        };
+
+        auto addStructure = [&](float startX, float endX, float topSurfaceY, bool isCeiling = false) {
             float snappedStart = std::floor(startX / grid) * grid + 15.f;
             float snappedEnd = std::ceil(endX / grid) * grid - 15.f;
             if (snappedEnd < snappedStart) snappedEnd = snappedStart;
 
-            for (float bx = snappedStart; bx <= snappedEnd; bx += grid) {
-                // Top surface block (1.0 standard block)
-                addObj(1, bx, blockCenterY, 0.f, 1.f, 2);
+            int cols = static_cast<int>(std::round((snappedEnd - snappedStart) / grid)) + 1;
+            float surfaceBlockY = isCeiling ? (topSurfaceY + 15.f) : (topSurfaceY - 15.f);
 
-                if (cfg.withDeco) {
-                    // Top glow trim
-                    addObj(505, bx, topSurfaceY + 2.f, 0.f, 1.f, 4);
-                    // Solid structural fill down toward ground
-                    for (float fillY = blockCenterY - grid; fillY >= 15.f; fillY -= grid) {
-                        int fillId = (static_cast<int>(bx / grid) % 2 == 0) ? 2 : 4;
-                        addObj(fillId, bx, fillY, 0.f, 1.f, 1);
+            for (int c = 0; c < cols; ++c) {
+                float bx = snappedStart + c * grid;
+
+                if (!cfg.withDeco) {
+                    addObj(4, bx, surfaceBlockY, 0.f, 1.f, 2);
+                    if (!isCeiling && surfaceBlockY >= 75.f && (c == 0 || c == cols - 1)) {
+                        addObj(4, bx, surfaceBlockY - grid, 0.f, 1.f, 1);
+                    }
+                } else {
+                    addObj(1, bx, surfaceBlockY, 0.f, 1.f, 3);
+                    addObj(505, bx, isCeiling ? (topSurfaceY - 2.f) : (topSurfaceY + 2.f), isCeiling ? 180.f : 0.f, 1.f, 5);
+                    addObj(516, bx + 6.f, surfaceBlockY + (isCeiling ? -6.f : 6.f), isCeiling ? 180.f : 0.f, 1.f, 1);
+
+                    float innerY = isCeiling ? (surfaceBlockY + grid) : (surfaceBlockY - grid);
+                    if (innerY >= 15.f && innerY <= 600.f) {
+                        addObj((c % 2 == 0) ? 7 : 2, bx, innerY, 0.f, 1.f, 2);
+                        addObj(1011, bx, innerY, 90.f, 0.85f, 4);
+                    }
+                    if (!isCeiling && (c == 0 || c == cols - 1)) {
+                        for (float py = innerY - grid; py >= 15.f; py -= grid) {
+                            addObj(915, bx, py, 0.f, 1.f, 0);
+                        }
                     }
                 }
             }
 
-            if (cfg.withDeco && addBottomCorners && blockCenterY > 45.f) {
-                // 45-degree underside slopes for clean floating structures
-                addObj(289, snappedStart, blockCenterY - grid, 180.f, 1.f, 2);
-                addObj(291, snappedEnd, blockCenterY - grid, 90.f, 1.f, 2);
+            if (!isCeiling && surfaceBlockY > 75.f && cols >= 3) {
+                addObj(289, snappedStart, surfaceBlockY - grid, 180.f, 1.f, 2);
+                addObj(291, snappedEnd, surfaceBlockY - grid, 90.f, 1.f, 2);
             }
         };
 
-        // Starting safe runway
-        float curX = 300.f;
-        float curY = 105.f; // Standing on top of Y=90 block
-        addPlatformSpan(0.f, 420.f, 105.f, false);
+        int curSpeedIdx = beatMap.startSpeedIdx;
+        float curSpeed = speedUnitsPerSec(curSpeedIdx);
+        GamemodeType curMode = static_cast<GamemodeType>(beatMap.startModeIdx);
 
-        // Build weighted gamemode distribution from player's telemetry
+        float curTime = 0.85f;
+        float curX = curSpeed * curTime;
+        float curY = 105.f;
+        bool onCeiling = false;
+
+        addStructure(0.f, curX + 90.f, 105.f, false);
+
         std::discrete_distribution<int> modeDist(profile.modeWeights.begin(), profile.modeWeights.end());
-        std::uniform_real_distribution<double> unitDist(0.0, 1.0);
+        size_t beatIdx = 0;
+        int lastPattern = -1;
+        int currentSection = 0; // 0=Intro, 1=Build, 2=Drop, 3=Break, 4=Climax
+        float nextModeSwitchTime = 6.5f;
 
-        GamemodeType currentMode = GamemodeType::Cube;
-        float nextPortalX = 1800.f;
+        while (curTime < targetDurationSec) {
+            float progress = curTime / targetDurationSec;
+            int newSection = 0;
+            if (progress < 0.18f) newSection = 0;
+            else if (progress < 0.35f) newSection = 1;
+            else if (progress < 0.68f) newSection = 2;
+            else if (progress < 0.82f) newSection = 3;
+            else newSection = 4;
 
-        while (curX < targetDistance) {
-            // Switch gamemodes smoothly every ~1800-2600 units
-            if (curX >= nextPortalX) {
-                GamemodeType nextMode = static_cast<GamemodeType>(modeDist(rng));
-                if (nextMode != currentMode) {
-                    currentMode = nextMode;
-                    curY = std::clamp(curY, 135.f, 255.f);
-                    int portalId = 12;
-                    switch (currentMode) {
-                        case GamemodeType::Cube: portalId = 12; break;
-                        case GamemodeType::Ship: portalId = 13; break;
-                        case GamemodeType::Ball: portalId = 47; break;
-                        case GamemodeType::UFO: portalId = 111; break;
-                        case GamemodeType::Wave: portalId = 660; break;
-                        case GamemodeType::Robot: portalId = 745; break;
-                        case GamemodeType::Spider: portalId = 1331; break;
-                        case GamemodeType::Swing: portalId = 1933; break;
-                    }
-                    addObj(portalId, curX, curY, 0.f, 1.f, 5);
-                    if (cfg.withDeco) {
-                        // Portal framing pillars
-                        addObj(915, curX, curY + 90.f, 0.f, 1.f, 0);
-                        addObj(915, curX, curY - 90.f, 0.f, 1.f, 0);
-                    }
+            while (beatIdx + 1 < beatMap.beatTimesSec.size() && beatMap.beatTimesSec[beatIdx] < curTime) {
+                beatIdx++;
+            }
+            float beatDelta = 0.45f;
+            if (beatIdx + 1 < beatMap.beatTimesSec.size()) {
+                beatDelta = std::clamp(beatMap.beatTimesSec[beatIdx + 1] - beatMap.beatTimesSec[beatIdx], 0.25f, 0.75f);
+            }
+
+            // Section transitions -> Speed Portals
+            if (newSection != currentSection) {
+                currentSection = newSection;
+                int desiredSpeed = 0;
+                int speedPortalId = 201;
+                if (currentSection == 1) { desiredSpeed = 2; speedPortalId = 202; }
+                else if (currentSection == 2) { desiredSpeed = (effectiveSkill > 6.5 ? 3 : 2); speedPortalId = (desiredSpeed == 3 ? 203 : 202); }
+                else if (currentSection == 3) { desiredSpeed = 0; speedPortalId = 201; }
+                else if (currentSection == 4) { desiredSpeed = 3; speedPortalId = 203; }
+
+                if (desiredSpeed != curSpeedIdx) {
+                    curSpeedIdx = desiredSpeed;
+                    curSpeed = speedUnitsPerSec(curSpeedIdx);
+                    addObj(speedPortalId, curX, curY + (onCeiling ? -30.f : 30.f), 0.f, 1.f, 6);
                 }
-                nextPortalX = curX + 2100.f + static_cast<float>(unitDist(rng) * 700.f);
             }
 
-            // Compute beat interval calibrated to player's CPS (guaranteed human-playable)
-            double beatSec = std::clamp(1.0 / targetCps, 0.22, 0.65);
-            if (currentMode == GamemodeType::Cube || currentMode == GamemodeType::Robot) {
-                beatSec = std::max(beatSec, 0.48); // Ensure full jump arc clearance
+            // Gamemode transitions
+            if (curTime >= nextModeSwitchTime) {
+                GamemodeType nextMode = static_cast<GamemodeType>(modeDist(rng));
+                if (nextMode == curMode) {
+                    nextMode = static_cast<GamemodeType>((static_cast<int>(curMode) + 1) % 8);
+                }
+                curMode = nextMode;
+                onCeiling = false;
+                curY = std::clamp(curY, 135.f, 285.f);
+
+                int portalId = 12;
+                switch (curMode) {
+                    case GamemodeType::Cube: portalId = 12; break;
+                    case GamemodeType::Ship: portalId = 13; break;
+                    case GamemodeType::Ball: portalId = 47; break;
+                    case GamemodeType::UFO: portalId = 111; break;
+                    case GamemodeType::Wave: portalId = 660; break;
+                    case GamemodeType::Robot: portalId = 745; break;
+                    case GamemodeType::Spider: portalId = 1331; break;
+                    case GamemodeType::Swing: portalId = 1933; break;
+                }
+                addObj(portalId, curX, curY + 30.f, 0.f, 1.f, 6);
+
+                if (cfg.withDeco) {
+                    addObj(913, curX, curY + 105.f, 0.f, 0.9f, 4);
+                }
+
+                float phraseLen = (currentSection == 2 || currentSection == 4) ? 5.5f : 7.5f;
+                nextModeSwitchTime = curTime + phraseLen;
             }
-            float stepDist = static_cast<float>(speed1x * beatSec);
 
-            if (currentMode == GamemodeType::Cube || currentMode == GamemodeType::Robot) {
-                double roll = unitDist(rng);
-                if (roll < 0.42) {
-                    // Verified Step-Up / Step-Down Platform Jump
-                    float deltaY = (unitDist(rng) < 0.55) ? 30.f : -30.f;
-                    if (curY + deltaY > 285.f) deltaY = -60.f;
-                    if (curY + deltaY < 105.f) deltaY = 30.f;
+            float minHumanDt = static_cast<float>(std::clamp(1.0 / targetCps, 0.24, 0.58));
+            float stepDt = std::max(beatDelta, minHumanDt);
 
-                    float landX = curX + stepDist;
-                    float landY = curY + deltaY;
-                    float deckLen = (effectiveSkill > 7.0) ? 90.f : 150.f;
+            if (curMode == GamemodeType::Cube || curMode == GamemodeType::Robot) {
+                int pattern = static_cast<int>(rng() % 4);
+                if (pattern == lastPattern) pattern = (pattern + 1) % 4;
+                lastPattern = pattern;
 
-                    addPlatformSpan(landX - 30.f, landX + deckLen, landY, true);
-                    curX = landX + deckLen;
+                if (pattern == 0) {
+                    // 1. Dynamic Staircase / Floating Island Jump + Optional Gap Hazard
+                    float jumpDt = std::max(stepDt, 0.48f);
+                    float dx = curSpeed * jumpDt;
+                    float dy = (curY < 240.f && unitDist(rng) < 0.65) ? 60.f : -60.f;
+                    if (curY + dy < 105.f) dy = 60.f;
+                    if (curY + dy > 420.f) dy = -60.f;
+
+                    float landX = curX + dx;
+                    float landY = curY + dy;
+                    float deckWidth = (currentSection == 2) ? 90.f : 150.f;
+
+                    addStructure(landX - 30.f, landX + deckWidth, landY, false);
+
+                    // Place a low gap saw/gear/monster safely below the jump arc
+                    if (!enabledAirHazards.empty() && unitDist(rng) < 0.65) {
+                        int airChoice = enabledAirHazards[rng() % enabledAirHazards.size()];
+                        float gapX = curX + dx * 0.5f;
+                        float gapY = std::min(curY, landY) - 42.f;
+                        if (airChoice == 1) addObj(88, gapX, gapY, 0.f, 0.85f, 2);
+                        else if (airChoice == 2) addObj(1705, gapX, gapY, 0.f, 0.85f, 2);
+                        else if (airChoice == 5) addObj(1585, gapX, gapY + 12.f, 0.f, 0.9f, 3);
+                    }
+
+                    curX = landX + deckWidth;
                     curY = landY;
-                } else if (roll < 0.74) {
-                    // Verified Orb Chain (Yellow 36 or Pink 141)
-                    float orbX = curX + stepDist * 0.55f;
-                    float orbY = curY + 52.f;
-                    int orbId = (unitDist(rng) < 0.65) ? 36 : 141;
-                    addObj(orbId, orbX, orbY, 0.f, 1.f, 4);
+                    curTime += (dx + deckWidth) / curSpeed;
+                } else if (pattern == 1) {
+                    // 2. Jump Pad Launch onto Elevated Tower
+                    float padApproach = 90.f;
+                    addStructure(curX, curX + padApproach, curY, false);
 
-                    float landX = orbX + stepDist * 0.65f;
-                    float landY = std::clamp(curY + (orbId == 36 ? 60.f : 30.f), 105.f, 300.f);
-                    addPlatformSpan(landX - 30.f, landX + 120.f, landY, true);
+                    bool highPad = (curY <= 300.f);
+                    int padId = highPad ? 35 : 140;
+                    float launchDy = highPad ? 120.f : 60.f;
+                    float airDt = highPad ? 0.72f : 0.54f;
+
+                    addObj(padId, curX + padApproach - 15.f, curY + 6.f, 0.f, 1.f, 5);
+                    if (cfg.withDeco) {
+                        addObj(913, curX + padApproach - 15.f, curY + 55.f, 90.f, 0.8f, 4);
+                    }
+
+                    float landX = curX + padApproach + curSpeed * airDt;
+                    float landY = std::clamp(curY + launchDy, 105.f, 450.f);
+                    addStructure(landX - 30.f, landX + 120.f, landY, false);
+
                     curX = landX + 120.f;
                     curY = landY;
-                } else {
-                    // Flat Runway with Skill-Calibrated Spike Cluster
-                    float runLen = std::max(270.f, stepDist * 1.4f);
-                    addPlatformSpan(curX, curX + runLen, curY, false);
+                    curTime += (padApproach + curSpeed * airDt + 120.f) / curSpeed;
+                } else if (pattern == 2) {
+                    // 3. Multi-Orb Midair Combo
+                    float orb1Dt = std::max(stepDt, 0.44f);
+                    float orb1X = curX + curSpeed * orb1Dt;
+                    float orb1Y = curY + 45.f;
+                    addObj(36, orb1X, orb1Y, 0.f, 1.f, 5);
 
-                    float spikeCenter = curX + runLen * 0.55f;
-                    int spikeCount = (effectiveSkill < 3.8) ? 1 : ((effectiveSkill < 7.2) ? 2 : 3);
-                    float startSpikeX = spikeCenter - ((spikeCount - 1) * 15.f);
-                    for (int s = 0; s < spikeCount; ++s) {
-                        addObj(8, startSpikeX + s * grid, curY + 15.f, 0.f, 1.f, 3);
-                    }
+                    float orb2Dt = std::max(stepDt, 0.42f);
+                    float orb2X = orb1X + curSpeed * orb2Dt;
+                    float orb2Y = orb1Y + 45.f;
+                    int secondOrb = (unitDist(rng) < 0.55) ? 141 : 36;
+                    addObj(secondOrb, orb2X, orb2Y, 0.f, 1.f, 5);
+
+                    float landX = orb2X + curSpeed * 0.48f;
+                    float landY = std::clamp(orb2Y - 15.f, 135.f, 450.f);
+                    addStructure(landX - 30.f, landX + 120.f, landY, false);
+
+                    curX = landX + 120.f;
+                    curY = landY;
+                    curTime += (curSpeed * (orb1Dt + orb2Dt + 0.48f) + 120.f) / curSpeed;
+                } else {
+                    // 4. Varied Surface Hazard Platform (Uses Your Selected Hazards!)
+                    float runDt = std::max(stepDt * 1.4f, 0.78f);
+                    float runLen = std::max(240.f, curSpeed * runDt);
+                    addStructure(curX, curX + runLen, curY, false);
+
+                    float hazardX = curX + runLen * 0.55f;
+                    placeSurfaceHazard(hazardX, curY, false);
 
                     curX += runLen;
+                    curTime += runLen / curSpeed;
                 }
-            } else if (currentMode == GamemodeType::Ship || currentMode == GamemodeType::UFO ||
-                       currentMode == GamemodeType::Wave || currentMode == GamemodeType::Swing) {
-                // Smooth Sine/Wave Corridor with Guaranteed Hitbox Clearance
+            } else if (curMode == GamemodeType::Ship || curMode == GamemodeType::UFO ||
+                       curMode == GamemodeType::Wave || curMode == GamemodeType::Swing) {
+                // Sculpted Flying / Wave Corridor with Selected Corridor Hazards
                 float segLen = 150.f;
-                float targetY = 165.f + static_cast<float>(std::sin(curX * 0.0025) * 95.f);
-                // Clamp vertical slope so Wave (45 deg) and Ship can always follow smoothly
-                float maxSlopeDelta = segLen * 0.52f;
-                float nextY = std::clamp(targetY, curY - maxSlopeDelta, curY + maxSlopeDelta);
-                nextY = std::clamp(nextY, 120.f, 300.f);
+                float waveFreq = (currentSection == 2 || currentSection == 4) ? 0.0032 : 0.0020;
+                float targetY = 225.f + static_cast<float>(std::sin(curX * waveFreq) * 120.f);
+                float maxSlope = segLen * 0.50f;
+                float nextY = std::clamp(targetY, curY - maxSlope, curY + maxSlope);
+                nextY = std::clamp(nextY, 135.f, 375.f);
 
-                // Corridor half-height scales with player's skill score (never narrower than 80 units)
-                float halfGap = static_cast<float>(std::clamp(145.0 - effectiveSkill * 6.0, 80.0, 145.0));
-                if (currentMode == GamemodeType::Wave) halfGap += 15.f;
+                float halfGap = static_cast<float>(std::clamp(145.0 - effectiveSkill * 5.5, 85.0, 145.0));
+                if (curMode == GamemodeType::Wave) halfGap += 15.f;
 
-                float floorTopY = std::max(45.f, nextY - halfGap);
-                float ceilBottomY = nextY + halfGap;
+                float floorY = std::max(45.f, nextY - halfGap);
+                float ceilY = nextY + halfGap;
 
-                addPlatformSpan(curX, curX + segLen, floorTopY, false);
-                // Ceiling structure
-                for (float bx = std::floor(curX / grid) * grid + 15.f; bx <= curX + segLen; bx += grid) {
-                    addObj(1, bx, ceilBottomY + 15.f, 0.f, 1.f, 2);
-                    if (cfg.withDeco) {
-                        addObj(505, bx, ceilBottomY - 2.f, 180.f, 1.f, 4);
-                        addObj(2, bx, ceilBottomY + 45.f, 0.f, 1.f, 1);
+                addStructure(curX, curX + segLen, floorY, false);
+                addStructure(curX, curX + segLen, ceilY, true);
+
+                // Place selected corridor hazard safely on alternating segments
+                if (!enabledAirHazards.empty() && static_cast<int>(curX / segLen) % 3 == 0) {
+                    bool topWall = (static_cast<int>(curX / segLen) % 2 == 0);
+                    float wallY = topWall ? ceilY : floorY;
+                    float dir = topWall ? -1.f : 1.f;
+                    int airChoice = enabledAirHazards[rng() % enabledAirHazards.size()];
+
+                    if (airChoice == 1) {
+                        addObj(89, curX + segLen * 0.5f, wallY + 12.f * dir, 0.f, 0.85f, 4);
+                    } else if (airChoice == 2) {
+                        addObj(1706, curX + segLen * 0.5f, wallY + 12.f * dir, 0.f, 0.85f, 4);
+                    } else if (airChoice == 5) {
+                        addObj(1584, curX + segLen * 0.5f, wallY + 18.f * dir, topWall ? 180.f : 0.f, 0.9f, 5);
+                    } else {
+                        addObj(8, curX + segLen * 0.5f, wallY + 15.f * dir, topWall ? 180.f : 0.f, 1.f, 4);
                     }
                 }
 
                 curX += segLen;
                 curY = nextY;
+                curTime += segLen / curSpeed;
             } else {
-                // Ball / Spider Gravity Flip Section
-                bool onCeiling = (static_cast<int>(curX / 240.f) % 2 == 1);
-                float spanLen = std::max(180.f, stepDist * 1.1f);
+                // Ball / Spider Dual-Surface Ceiling & Floor Rhythm
+                float spanDt = std::max(stepDt * 1.15f, 0.55f);
+                float spanLen = std::max(180.f, curSpeed * spanDt);
                 float floorY = 105.f;
-                float ceilY = 285.f;
+                float ceilY = 315.f;
 
-                addPlatformSpan(curX, curX + spanLen, floorY, false);
-                for (float bx = std::floor(curX / grid) * grid + 15.f; bx <= curX + spanLen; bx += grid) {
-                    addObj(1, bx, ceilY + 15.f, 0.f, 1.f, 2);
-                    if (cfg.withDeco) {
-                        addObj(505, bx, ceilY - 2.f, 180.f, 1.f, 4);
-                        addObj(4, bx, ceilY + 45.f, 0.f, 1.f, 1);
-                    }
-                }
+                addStructure(curX, curX + spanLen, floorY, false);
+                addStructure(curX, curX + spanLen, ceilY, true);
 
-                // Place a spike on the opposite surface so switching has real rhythm
-                float hazardX = curX + spanLen * 0.5f;
+                float midX = curX + spanLen * 0.5f;
                 if (onCeiling) {
-                    addObj(8, hazardX, floorY + 15.f, 0.f, 1.f, 3);
-                    curY = ceilY - 15.f;
-                } else {
-                    addObj(8, hazardX, ceilY - 15.f, 180.f, 1.f, 3);
+                    placeSurfaceHazard(midX, ceilY, true);
+                    if (cfg.withDeco) addObj(913, midX, (floorY + ceilY) * 0.5f, -90.f, 0.8f, 3);
+                    onCeiling = false;
                     curY = floorY;
-                }
-
-                curX += spanLen;
-            }
-        }
-
-        // Final safe landing zone
-        addPlatformSpan(curX, curX + 450.f, 105.f, false);
-
-        // Serialize to Geometry Dash object string
-        std::ostringstream ss;
-        for (const auto& obj : objects) {
-            ss << "1," << obj.id
-               << ",2," << obj.x
-               << ",3," << obj.y;
-            if (obj.rotation != 0.f) ss << ",6," << obj.rotation;
-            if (obj.scale != 1.f) ss << ",32," << obj.scale;
-            if (obj.zOrder != 0) ss << ",25," << obj.zOrder;
-            ss << ";";
-        }
-        return ss.str();
-    }
-};
-
-class SmartGenPopup : public geode::Popup {
-protected:
-    EditorUI* m_editorUI = nullptr;
-    LevelSynthesizer::Config m_config;
-    CCLabelBMFont* m_decoLabel = nullptr;
-    CCLabelBMFont* m_lenLabel = nullptr;
-    CCLabelBMFont* m_diffLabel = nullptr;
-
-    bool init(EditorUI* editorUI) {
-        if (!Popup::init(380.f, 245.f)) {
-            return false;
-        }
-        m_editorUI = editorUI;
-        this->setTitle("Smart Gameplay Level Generator");
-
-        auto profile = GameplayProfile::load();
-        auto winSize = m_mainLayer->getContentSize();
-
-        // Analyzed Player Telemetry Card
-        auto statsText = fmt::format(
-            "Analyzed Skill: {:.1f}/10  |  Avg Speed: {:.1f} CPS\nAvg Hold: {:.0f} ms  |  Best Mode: {} ({} clicks)",
-            profile.skillScore,
-            profile.avgCps,
-            profile.avgHoldMs,
-            GameplayProfile::modeName(profile.favoriteMode()),
-            profile.totalClicks
-        );
-        auto statsLabel = CCLabelBMFont::create(statsText.c_str(), "chatFont.fnt");
-        statsLabel->setScale(0.68f);
-        statsLabel->setAlignment(kCCTextAlignmentCenter);
-        statsLabel->setPosition({winSize.width / 2.f, winSize.height - 62.f});
-        m_mainLayer->addChild(statsLabel);
-
-        // Option 1: Deco Toggle
-        auto decoSpr = ButtonSprite::create("Style: With Deco", "goldFont.fnt", "GJ_button_01.png", 0.7f);
-        decoSpr->setScale(0.65f);
-        m_decoLabel = decoSpr->m_label;
-        auto decoBtn = CCMenuItemSpriteExtra::create(decoSpr, this, menu_selector(SmartGenPopup::onToggleDeco));
-        decoBtn->setPosition({winSize.width / 2.f - 85.f, winSize.height - 115.f});
-        m_buttonMenu->addChild(decoBtn);
-
-        // Option 2: Length Toggle
-        auto lenSpr = ButtonSprite::create("Length: Medium", "goldFont.fnt", "GJ_button_01.png", 0.7f);
-        lenSpr->setScale(0.65f);
-        m_lenLabel = lenSpr->m_label;
-        auto lenBtn = CCMenuItemSpriteExtra::create(lenSpr, this, menu_selector(SmartGenPopup::onToggleLength));
-        lenBtn->setPosition({winSize.width / 2.f + 85.f, winSize.height - 115.f});
-        m_buttonMenu->addChild(lenBtn);
-
-        // Option 3: Difficulty Calibration Toggle
-        auto diffSpr = ButtonSprite::create("Difficulty: Auto (Your Skill)", "goldFont.fnt", "GJ_button_04.png", 0.7f);
-        diffSpr->setScale(0.65f);
-        m_diffLabel = diffSpr->m_label;
-        auto diffBtn = CCMenuItemSpriteExtra::create(diffSpr, this, menu_selector(SmartGenPopup::onToggleDiff));
-        diffBtn->setPosition({winSize.width / 2.f, winSize.height - 155.f});
-        m_buttonMenu->addChild(diffBtn);
-
-        // Generate Action Button
-        auto genSpr = ButtonSprite::create("Generate Level", "goldFont.fnt", "GJ_button_01.png", 0.85f);
-        genSpr->setScale(0.8f);
-        auto genBtn = CCMenuItemSpriteExtra::create(genSpr, this, menu_selector(SmartGenPopup::onGenerate));
-        genBtn->setPosition({winSize.width / 2.f, 34.f});
-        m_buttonMenu->addChild(genBtn);
-
-        return true;
-    }
-
-    void onToggleDeco(CCObject*) {
-        m_config.withDeco = !m_config.withDeco;
-        if (m_decoLabel) {
-            m_decoLabel->setString(m_config.withDeco ? "Style: With Deco" : "Style: Layout Only");
-        }
-    }
-
-    void onToggleLength(CCObject*) {
-        m_config.lengthTier = (m_config.lengthTier + 1) % 3;
-        if (m_lenLabel) {
-            const char* names[] = {"Length: Short", "Length: Medium", "Length: Long"};
-            m_lenLabel->setString(names[m_config.lengthTier]);
-        }
-    }
-
-    void onToggleDiff(CCObject*) {
-        m_config.difficultyMode = (m_config.difficultyMode + 1) % 3;
-        if (m_diffLabel) {
-            const char* names[] = {
-                "Difficulty: Auto (Your Skill)",
-                "Difficulty: Chill",
-                "Difficulty: Demon"
-            };
-            m_diffLabel->setString(names[m_config.difficultyMode]);
-        }
-    }
-
-    void onGenerate(CCObject*) {
-        if (!m_editorUI || !m_editorUI->m_editorLayer) return;
-
-        auto profile = GameplayProfile::load();
-        std::string levelStr = LevelSynthesizer::generate(profile, m_config);
-
-        auto createdObjs = m_editorUI->m_editorLayer->createObjectsFromString(levelStr, false, false);
-        if (createdObjs && createdObjs->count() > 0) {
-            m_editorUI->selectObjects(createdObjs, true);
-            Notification::create(
-                fmt::format("Generated {} objects ({})!", createdObjs->count(), m_config.withDeco ? "With Deco" : "Layout"),
-                NotificationIcon::Success
-            )->show();
-        }
-
-        this->onClose(nullptr);
-    }
-
-public:
-    static SmartGenPopup* create(EditorUI* editorUI) {
-        auto ret = new SmartGenPopup();
-        if (ret && ret->init(editorUI)) {
-            ret->autorelease();
-            return ret;
-        }
-        CC_SAFE_DELETE(ret);
-        return nullptr;
-    }
-};
-
-} // namespace
-
-class $modify(TelemetryPlayerObject, PlayerObject) {
-    bool pushButton(PlayerButton button) {
-        bool res = PlayerObject::pushButton(button);
-        if (button == PlayerButton::Jump && m_gameLayer && typeinfo_cast<PlayLayer*>(m_gameLayer)) {
-            auto now = std::chrono::steady_clock::now();
-            auto profile = GameplayProfile::load();
-
-            if (g_telemetry.hasLastClick) {
-                double dtSec = std::chrono::duration<double>(now - g_telemetry.lastClick).count();
-                if (dtSec > 0.05 && dtSec < 2.5) {
-                    double instantCps = 1.0 / dtSec;
-                    profile.avgCps = profile.avgCps * 0.92 + instantCps * 0.08;
-                }
-            }
-
-            g_telemetry.lastClick = now;
-            g_telemetry.pressDown = now;
-            g_telemetry.hasLastClick = true;
-            g_telemetry.isHolding = true;
-            g_telemetry.clicksThisRun++;
-
-            profile.totalClicks++;
-            size_t modeIdx = static_cast<size_t>(detectPlayerMode(this));
-            profile.modeWeights[modeIdx] = std::min(10.0, profile.modeWeights[modeIdx] + 0.02);
-            profile.save();
-        }
-        return res;
-    }
-
-    bool releaseButton(PlayerButton button) {
-        bool res = PlayerObject::releaseButton(button);
-        if (button == PlayerButton::Jump && g_telemetry.isHolding && m_gameLayer && typeinfo_cast<PlayLayer*>(m_gameLayer)) {
-            auto now = std::chrono::steady_clock::now();
-            double holdMs = std::chrono::duration<double, std::milli>(now - g_telemetry.pressDown).count();
-            if (holdMs > 15.0 && holdMs < 3000.0) {
-                auto profile = GameplayProfile::load();
-                profile.avgHoldMs = profile.avgHoldMs * 0.90 + holdMs * 0.10;
-                profile.save();
-            }
-            g_telemetry.isHolding = false;
-        }
-        return res;
-    }
-};
-
-class $modify(TelemetryPlayLayer, PlayLayer) {
-    void resetLevel() {
-        PlayLayer::resetLevel();
-        g_telemetry.runStart = std::chrono::steady_clock::now();
-        g_telemetry.hasLastClick = false;
-        g_telemetry.isHolding = false;
-        g_telemetry.clicksThisRun = 0;
-    }
-
-    void destroyPlayer(PlayerObject* player, GameObject* object) {
-        PlayLayer::destroyPlayer(player, object);
-        if (player == m_player1) {
-            double survivedSec = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - g_telemetry.runStart
-            ).count();
-
-            if (g_telemetry.clicksThisRun >= 3) {
-                auto profile = GameplayProfile::load();
-                if (survivedSec > 6.0) {
-                    profile.skillScore = std::min(10.0, profile.skillScore + 0.15);
-                } else if (survivedSec < 2.0) {
-                    profile.skillScore = std::max(1.0, profile.skillScore - 0.10);
-                }
-                profile.save();
-            }
-        }
-    }
-
-    void levelComplete() {
-        PlayLayer::levelComplete();
-        auto profile = GameplayProfile::load();
-        profile.skillScore = std::min(10.0, profile.skillScore + 0.40);
-        profile.save();
-    }
-};
-
-class $modify(SmartGenEditorUI, EditorUI) {
-    bool init(LevelEditorLayer* editorLayer) {
-        if (!EditorUI::init(editorLayer)) {
-            return false;
-        }
-
-        auto spr = ButtonSprite::create("Smart Gen", "goldFont.fnt", "GJ_button_01.png", 0.8f);
-        spr->setScale(0.5f);
-
-        auto btn = CCMenuItemSpriteExtra::create(
-            spr,
-            this,
-            menu_selector(SmartGenEditorUI::onOpenSmartGen)
-        );
-        btn->setID("smart-gen-btn"_spr);
-
-        if (auto menu = this->getChildByID("editor-buttons-menu")) {
-            menu->addChild(btn);
-            menu->updateLayout();
-        }
-
-        return true;
-    }
-
-    void onOpenSmartGen(CCObject*) {
-        if (auto popup = SmartGenPopup::create(this)) {
-            popup->show();
-        }
-    }
-};
+                } else {
+                    placeSurfaceHazard(midX, floorY, false);
+                    if (cfg.withDeco) addObj(913, midX, (floorY + ceilY) * 0.5f, 90.f, 0.8
