@@ -591,4 +591,415 @@ public:
                     curY = floorY;
                 } else {
                     placeSurfaceHazard(midX, floorY, false);
-                    if (cfg.withDeco) addObj(913, midX, (floorY + ceilY) * 0.5f, 90.f, 0.8
+                    if (cfg.withDeco) addObj(913, midX, (floorY + ceilY) * 0.5f, 90.f, 0.8f, 3);
+                    onCeiling = true;
+                    curY = ceilY;
+                }
+
+                curX += spanLen;
+                curTime += spanLen / curSpeed;
+            }
+        }
+
+        addStructure(curX, curX + 450.f, 105.f, false);
+
+        std::ostringstream ss;
+        for (const auto& obj : objects) {
+            ss << "1," << obj.id
+               << ",2," << obj.x
+               << ",3," << obj.y;
+            if (obj.rotation != 0.f) ss << ",6," << obj.rotation;
+            if (obj.scale != 1.f) ss << ",32," << obj.scale;
+            if (obj.zOrder != 0) ss << ",25," << obj.zOrder;
+            ss << ";";
+        }
+        return ss.str();
+    }
+};
+
+class SmartGenPopup : public geode::Popup {
+protected:
+    EditorUI* m_editorUI = nullptr;
+    LevelSynthesizer::Config m_config;
+    std::vector<LibrarySongEntry> m_librarySongs;
+    int m_selectedSongIdx = 0;
+
+    CCLabelBMFont* m_songLabel = nullptr;
+    CCLabelBMFont* m_decoLabel = nullptr;
+    CCLabelBMFont* m_lenLabel = nullptr;
+    CCLabelBMFont* m_diffLabel = nullptr;
+    CCLabelBMFont* m_bpmLabel = nullptr;
+
+    CCLabelBMFont* m_spikeLabel = nullptr;
+    CCLabelBMFont* m_sawLabel = nullptr;
+    CCLabelBMFont* m_gearLabel = nullptr;
+    CCLabelBMFont* m_fireLabel = nullptr;
+    CCLabelBMFont* m_thornLabel = nullptr;
+    CCLabelBMFont* m_monsterLabel = nullptr;
+
+    void updateSongDisplay() {
+        if (!m_songLabel) return;
+        if (m_librarySongs.empty()) {
+            m_songLabel->setString("Library Song: None Saved (Download in Song Menu)");
+            m_songLabel->limitLabelWidth(290.f, 0.62f, 0.35f);
+            return;
+        }
+        const auto& s = m_librarySongs[m_selectedSongIdx];
+        auto text = fmt::format("Song ({}/{}): {} - {} (#{})",
+            m_selectedSongIdx + 1,
+            m_librarySongs.size(),
+            s.title,
+            s.artist,
+            s.songID
+        );
+        m_songLabel->setString(text.c_str());
+        m_songLabel->limitLabelWidth(290.f, 0.64f, 0.35f);
+
+        // Apply chosen in-game library song directly to the current level
+        if (m_editorUI && m_editorUI->m_editorLayer && m_editorUI->m_editorLayer->m_levelSettings) {
+            m_editorUI->m_editorLayer->m_levelSettings->m_songID = s.songID;
+            m_editorUI->m_editorLayer->m_levelSettings->m_audioTrack = 0;
+        }
+    }
+
+    bool init(EditorUI* editorUI) {
+        if (!Popup::init(430.f, 315.f)) {
+            return false;
+        }
+        m_editorUI = editorUI;
+        this->setTitle("Smart Gameplay Generator v3.0");
+
+        auto profile = GameplayProfile::load();
+        int currentSongID = (editorUI && editorUI->m_editorLayer && editorUI->m_editorLayer->m_levelSettings)
+            ? editorUI->m_editorLayer->m_levelSettings->m_songID
+            : 0;
+
+        m_librarySongs = fetchInGameLibrarySongs(currentSongID);
+        for (size_t i = 0; i < m_librarySongs.size(); ++i) {
+            if (m_librarySongs[i].songID == currentSongID) {
+                m_selectedSongIdx = static_cast<int>(i);
+                break;
+            }
+        }
+
+        auto beatMap = SongBeatMap::extract(editorUI ? editorUI->m_editorLayer : nullptr, 128.f);
+        auto winSize = m_mainLayer->getContentSize();
+        float cx = winSize.width / 2.f;
+
+        // Telemetry & Beat Sync Status
+        std::string syncInfo = beatMap.fromGuidelines
+            ? fmt::format("{} Beat Lines Synced", beatMap.beatTimesSec.size())
+            : "BPM Preset Sync";
+        auto statsText = fmt::format(
+            "Skill: {:.1f}/10  |  Speed: {:.1f} CPS  |  Best: {}  |  {}",
+            profile.skillScore,
+            profile.avgCps,
+            GameplayProfile::modeName(profile.favoriteMode()),
+            syncInfo
+        );
+        auto statsLabel = CCLabelBMFont::create(statsText.c_str(), "chatFont.fnt");
+        statsLabel->setScale(0.62f);
+        statsLabel->setPosition({cx, winSize.height - 52.f});
+        m_mainLayer->addChild(statsLabel);
+
+        // In-Game Music Library / Saved Song Selector Row
+        auto prevSpr = ButtonSprite::create("<", "goldFont.fnt", "GJ_button_04.png", 0.7f);
+        prevSpr->setScale(0.55f);
+        auto prevBtn = CCMenuItemSpriteExtra::create(prevSpr, this, menu_selector(SmartGenPopup::onPrevSong));
+        prevBtn->setPosition({cx - 172.f, winSize.height - 84.f});
+        m_buttonMenu->addChild(prevBtn);
+
+        m_songLabel = CCLabelBMFont::create("", "goldFont.fnt");
+        m_songLabel->setPosition({cx, winSize.height - 84.f});
+        m_mainLayer->addChild(m_songLabel);
+        updateSongDisplay();
+
+        auto nextSpr = ButtonSprite::create(">", "goldFont.fnt", "GJ_button_04.png", 0.7f);
+        nextSpr->setScale(0.55f);
+        auto nextBtn = CCMenuItemSpriteExtra::create(nextSpr, this, menu_selector(SmartGenPopup::onNextSong));
+        nextBtn->setPosition({cx + 172.f, winSize.height - 84.f});
+        m_buttonMenu->addChild(nextBtn);
+
+        // Core Settings 2x2 Grid
+        auto decoSpr = ButtonSprite::create("Style: With Deco", "goldFont.fnt", "GJ_button_01.png", 0.7f);
+        decoSpr->setScale(0.58f);
+        m_decoLabel = decoSpr->m_label;
+        auto decoBtn = CCMenuItemSpriteExtra::create(decoSpr, this, menu_selector(SmartGenPopup::onToggleDeco));
+        decoBtn->setPosition({cx - 95.f, winSize.height - 122.f});
+        m_buttonMenu->addChild(decoBtn);
+
+        auto lenSpr = ButtonSprite::create("Length: Medium", "goldFont.fnt", "GJ_button_01.png", 0.7f);
+        lenSpr->setScale(0.58f);
+        m_lenLabel = lenSpr->m_label;
+        auto lenBtn = CCMenuItemSpriteExtra::create(lenSpr, this, menu_selector(SmartGenPopup::onToggleLength));
+        lenBtn->setPosition({cx + 95.f, winSize.height - 122.f});
+        m_buttonMenu->addChild(lenBtn);
+
+        auto diffSpr = ButtonSprite::create("Difficulty: Auto", "goldFont.fnt", "GJ_button_04.png", 0.7f);
+        diffSpr->setScale(0.58f);
+        m_diffLabel = diffSpr->m_label;
+        auto diffBtn = CCMenuItemSpriteExtra::create(diffSpr, this, menu_selector(SmartGenPopup::onToggleDiff));
+        diffBtn->setPosition({cx - 95.f, winSize.height - 158.f});
+        m_buttonMenu->addChild(diffBtn);
+
+        auto bpmSpr = ButtonSprite::create("Sync: Auto (128)", "goldFont.fnt", "GJ_button_04.png", 0.7f);
+        bpmSpr->setScale(0.58f);
+        m_bpmLabel = bpmSpr->m_label;
+        auto bpmBtn = CCMenuItemSpriteExtra::create(bpmSpr, this, menu_selector(SmartGenPopup::onToggleBpm));
+        bpmBtn->setPosition({cx + 95.f, winSize.height - 158.f});
+        m_buttonMenu->addChild(bpmBtn);
+
+        // Selectable Hazards Header & 6 Toggle Buttons (2x3 Grid)
+        auto hazHeader = CCLabelBMFont::create("Choose Hazards (Tap to Toggle):", "chatFont.fnt");
+        hazHeader->setScale(0.65f);
+        hazHeader->setPosition({cx, winSize.height - 188.f});
+        m_mainLayer->addChild(hazHeader);
+
+        auto makeHazBtn = [&](const char* text, float x, float y, SEL_MenuHandler cb, CCLabelBMFont*& outLbl) {
+            auto spr = ButtonSprite::create(text, "goldFont.fnt", "GJ_button_06.png", 0.7f);
+            spr->setScale(0.52f);
+            outLbl = spr->m_label;
+            auto btn = CCMenuItemSpriteExtra::create(spr, this, cb);
+            btn->setPosition({x, y});
+            m_buttonMenu->addChild(btn);
+        };
+
+        makeHazBtn("Spikes: ON", cx - 130.f, winSize.height - 214.f, menu_selector(SmartGenPopup::onToggleSpikes), m_spikeLabel);
+        makeHazBtn("Saws: ON", cx, winSize.height - 214.f, menu_selector(SmartGenPopup::onToggleSaws), m_sawLabel);
+        makeHazBtn("Gears: ON", cx + 130.f, winSize.height - 214.f, menu_selector(SmartGenPopup::onToggleGears), m_gearLabel);
+
+        makeHazBtn("Fire: ON", cx - 130.f, winSize.height - 246.f, menu_selector(SmartGenPopup::onToggleFire), m_fireLabel);
+        makeHazBtn("Thorns: ON", cx, winSize.height - 246.f, menu_selector(SmartGenPopup::onToggleThorns), m_thornLabel);
+        makeHazBtn("Monsters: ON", cx + 130.f, winSize.height - 246.f, menu_selector(SmartGenPopup::onToggleMonsters), m_monsterLabel);
+
+        // Generate Action Button
+        auto genSpr = ButtonSprite::create("Generate Level", "goldFont.fnt", "GJ_button_01.png", 0.85f);
+        genSpr->setScale(0.76f);
+        auto genBtn = CCMenuItemSpriteExtra::create(genSpr, this, menu_selector(SmartGenPopup::onGenerate));
+        genBtn->setPosition({cx, 28.f});
+        m_buttonMenu->addChild(genBtn);
+
+        return true;
+    }
+
+    void onPrevSong(CCObject*) {
+        if (m_librarySongs.empty()) return;
+        m_selectedSongIdx = (m_selectedSongIdx - 1 + static_cast<int>(m_librarySongs.size())) % static_cast<int>(m_librarySongs.size());
+        updateSongDisplay();
+    }
+
+    void onNextSong(CCObject*) {
+        if (m_librarySongs.empty()) return;
+        m_selectedSongIdx = (m_selectedSongIdx + 1) % static_cast<int>(m_librarySongs.size());
+        updateSongDisplay();
+    }
+
+    void onToggleDeco(CCObject*) {
+        m_config.withDeco = !m_config.withDeco;
+        if (m_decoLabel) m_decoLabel->setString(m_config.withDeco ? "Style: With Deco" : "Style: Layout Only");
+    }
+
+    void onToggleLength(CCObject*) {
+        m_config.lengthTier = (m_config.lengthTier + 1) % 3;
+        if (m_lenLabel) {
+            const char* names[] = {"Length: Short", "Length: Medium", "Length: Long"};
+            m_lenLabel->setString(names[m_config.lengthTier]);
+        }
+    }
+
+    void onToggleDiff(CCObject*) {
+        m_config.difficultyMode = (m_config.difficultyMode + 1) % 3;
+        if (m_diffLabel) {
+            const char* names[] = {"Difficulty: Auto", "Difficulty: Chill", "Difficulty: Demon"};
+            m_diffLabel->setString(names[m_config.difficultyMode]);
+        }
+    }
+
+    void onToggleBpm(CCObject*) {
+        m_config.bpmPreset = (m_config.bpmPreset + 1) % 5;
+        if (m_bpmLabel) {
+            const char* names[] = {"Sync: Auto (128)", "Sync: 115 BPM", "Sync: 128 BPM", "Sync: 145 BPM", "Sync: 174 BPM"};
+            m_bpmLabel->setString(names[m_config.bpmPreset]);
+        }
+    }
+
+    void onToggleSpikes(CCObject*) {
+        m_config.hazSpikes = !m_config.hazSpikes;
+        if (m_spikeLabel) m_spikeLabel->setString(m_config.hazSpikes ? "Spikes: ON" : "Spikes: OFF");
+    }
+
+    void onToggleSaws(CCObject*) {
+        m_config.hazSaws = !m_config.hazSaws;
+        if (m_sawLabel) m_sawLabel->setString(m_config.hazSaws ? "Saws: ON" : "Saws: OFF");
+    }
+
+    void onToggleGears(CCObject*) {
+        m_config.hazGears = !m_config.hazGears;
+        if (m_gearLabel) m_gearLabel->setString(m_config.hazGears ? "Gears: ON" : "Gears: OFF");
+    }
+
+    void onToggleFire(CCObject*) {
+        m_config.hazFire = !m_config.hazFire;
+        if (m_fireLabel) m_fireLabel->setString(m_config.hazFire ? "Fire: ON" : "Fire: OFF");
+    }
+
+    void onToggleThorns(CCObject*) {
+        m_config.hazThorns = !m_config.hazThorns;
+        if (m_thornLabel) m_thornLabel->setString(m_config.hazThorns ? "Thorns: ON" : "Thorns: OFF");
+    }
+
+    void onToggleMonsters(CCObject*) {
+        m_config.hazMonsters = !m_config.hazMonsters;
+        if (m_monsterLabel) m_monsterLabel->setString(m_config.hazMonsters ? "Monsters: ON" : "Monsters: OFF");
+    }
+
+    void onGenerate(CCObject*) {
+        if (!m_editorUI || !m_editorUI->m_editorLayer) return;
+
+        float fallbackBpms[] = {128.f, 115.f, 128.f, 145.f, 174.f};
+        auto profile = GameplayProfile::load();
+        auto beatMap = SongBeatMap::extract(m_editorUI->m_editorLayer, fallbackBpms[m_config.bpmPreset]);
+        std::string levelStr = LevelSynthesizer::generate(profile, m_config, beatMap);
+
+        auto createdObjs = m_editorUI->m_editorLayer->createObjectsFromString(levelStr, false, false);
+        if (createdObjs && createdObjs->count() > 0) {
+            m_editorUI->selectObjects(createdObjs, true);
+            Notification::create(
+                fmt::format(
+                    "Built {} objs ({}{})!",
+                    createdObjs->count(),
+                    m_config.withDeco ? "Deco" : "Layout",
+                    beatMap.fromGuidelines ? " + Song Sync" : ""
+                ),
+                NotificationIcon::Success
+            )->show();
+        }
+
+        this->onClose(nullptr);
+    }
+
+public:
+    static SmartGenPopup* create(EditorUI* editorUI) {
+        auto ret = new SmartGenPopup();
+        if (ret && ret->init(editorUI)) {
+            ret->autorelease();
+            return ret;
+        }
+        CC_SAFE_DELETE(ret);
+        return nullptr;
+    }
+};
+
+} // namespace
+
+class $modify(TelemetryPlayerObject, PlayerObject) {
+    bool pushButton(PlayerButton button) {
+        bool res = PlayerObject::pushButton(button);
+        if (button == PlayerButton::Jump && m_gameLayer && typeinfo_cast<PlayLayer*>(m_gameLayer)) {
+            auto now = std::chrono::steady_clock::now();
+            auto profile = GameplayProfile::load();
+
+            if (g_telemetry.hasLastClick) {
+                double dtSec = std::chrono::duration<double>(now - g_telemetry.lastClick).count();
+                if (dtSec > 0.05 && dtSec < 2.5) {
+                    double instantCps = 1.0 / dtSec;
+                    profile.avgCps = profile.avgCps * 0.92 + instantCps * 0.08;
+                }
+            }
+
+            g_telemetry.lastClick = now;
+            g_telemetry.pressDown = now;
+            g_telemetry.hasLastClick = true;
+            g_telemetry.isHolding = true;
+            g_telemetry.clicksThisRun++;
+
+            profile.totalClicks++;
+            size_t modeIdx = static_cast<size_t>(detectPlayerMode(this));
+            profile.modeWeights[modeIdx] = std::min(10.0, profile.modeWeights[modeIdx] + 0.02);
+            profile.save();
+        }
+        return res;
+    }
+
+    bool releaseButton(PlayerButton button) {
+        bool res = PlayerObject::releaseButton(button);
+        if (button == PlayerButton::Jump && g_telemetry.isHolding && m_gameLayer && typeinfo_cast<PlayLayer*>(m_gameLayer)) {
+            auto now = std::chrono::steady_clock::now();
+            double holdMs = std::chrono::duration<double, std::milli>(now - g_telemetry.pressDown).count();
+            if (holdMs > 15.0 && holdMs < 3000.0) {
+                auto profile = GameplayProfile::load();
+                profile.avgHoldMs = profile.avgHoldMs * 0.90 + holdMs * 0.10;
+                profile.save();
+            }
+            g_telemetry.isHolding = false;
+        }
+        return res;
+    }
+};
+
+class $modify(TelemetryPlayLayer, PlayLayer) {
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        g_telemetry.runStart = std::chrono::steady_clock::now();
+        g_telemetry.hasLastClick = false;
+        g_telemetry.isHolding = false;
+        g_telemetry.clicksThisRun = 0;
+    }
+
+    void destroyPlayer(PlayerObject* player, GameObject* object) {
+        PlayLayer::destroyPlayer(player, object);
+        if (player == m_player1) {
+            double survivedSec = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - g_telemetry.runStart
+            ).count();
+
+            if (g_telemetry.clicksThisRun >= 3) {
+                auto profile = GameplayProfile::load();
+                if (survivedSec > 6.0) {
+                    profile.skillScore = std::min(10.0, profile.skillScore + 0.15);
+                } else if (survivedSec < 2.0) {
+                    profile.skillScore = std::max(1.0, profile.skillScore - 0.10);
+                }
+                profile.save();
+            }
+        }
+    }
+
+    void levelComplete() {
+        PlayLayer::levelComplete();
+        auto profile = GameplayProfile::load();
+        profile.skillScore = std::min(10.0, profile.skillScore + 0.40);
+        profile.save();
+    }
+};
+
+class $modify(SmartGenEditorUI, EditorUI) {
+    bool init(LevelEditorLayer* editorLayer) {
+        if (!EditorUI::init(editorLayer)) {
+            return false;
+        }
+
+        auto spr = ButtonSprite::create("Smart Gen", "goldFont.fnt", "GJ_button_01.png", 0.8f);
+        spr->setScale(0.42f);
+
+        auto btn = CCMenuItemSpriteExtra::create(
+            spr,
+            this,
+            menu_selector(SmartGenEditorUI::onOpenSmartGen)
+        );
+        btn->setID("smart-gen-btn"_spr);
+
+        if (auto menu = this->getChildByID("editor-buttons-menu")) {
+            menu->addChild(btn);
+            menu->updateLayout();
+        }
+
+        return true;
+    }
+
+    void onOpenSmartGen(CCObject*) {
+        if (auto popup = SmartGenPopup::create(this)) {
+            popup->show();
+        }
+    }
+};
