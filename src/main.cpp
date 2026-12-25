@@ -110,37 +110,87 @@ struct LibrarySongEntry {
     std::string artist;
 };
 
+void addUniqueSong(std::vector<LibrarySongEntry>& list, int songID, std::string title, std::string artist) {
+    if (songID <= 0) return;
+    for (auto& existing : list) {
+        if (existing.songID == songID) {
+            if (!title.empty() && existing.title.rfind("Song #", 0) == 0) {
+                existing.title = std::move(title);
+                existing.artist = std::move(artist);
+            }
+            return;
+        }
+    }
+    if (title.empty()) title = fmt::format("Song #{}", songID);
+    if (artist.empty()) artist = "In-Game Library";
+    list.push_back({songID, std::move(title), std::move(artist)});
+}
+
+void extractSongInfoObject(std::vector<LibrarySongEntry>& list, CCObject* rawObj) {
+    auto* songObj = typeinfo_cast<SongInfoObject*>(rawObj);
+    if (!songObj) return;
+    int id = 0;
+    std::string title;
+    std::string artist;
+    if constexpr (requires(SongInfoObject* s) { s->m_songID; }) {
+        id = songObj->m_songID;
+    }
+    if constexpr (requires(SongInfoObject* s) { s->m_songName; }) {
+        title = std::string(songObj->m_songName);
+    }
+    if constexpr (requires(SongInfoObject* s) { s->m_artistName; }) {
+        artist = std::string(songObj->m_artistName);
+    }
+    addUniqueSong(list, id, std::move(title), std::move(artist));
+}
+
 std::vector<LibrarySongEntry> fetchInGameLibrarySongs(int currentSongID) {
     std::vector<LibrarySongEntry> list;
-    auto* mdm = MusicDownloadManager::sharedState();
-    if (mdm) {
-        if (auto* downloaded = mdm->getDownloadedSongs()) {
-            for (auto* songObj : CCArrayExt<SongInfoObject*>(downloaded)) {
-                if (!songObj) continue;
-                LibrarySongEntry entry;
-                entry.songID = songObj->m_songID;
-                entry.title = std::string(songObj->m_songName);
-                entry.artist = std::string(songObj->m_artistName);
-                if (entry.title.empty()) entry.title = fmt::format("Song #{}", entry.songID);
-                if (entry.artist.empty()) entry.artist = "Music Library";
-                list.push_back(std::move(entry));
+
+    // 1. Always put the level's currently active custom/library song first
+    if (currentSongID > 0) {
+        addUniqueSong(list, currentSongID, fmt::format("Current Song #{}", currentSongID), "Selected Track");
+    }
+
+    // 2. Scan MusicDownloadManager safely across Windows & Android bindings
+    if (auto* mdm = MusicDownloadManager::sharedState()) {
+        if constexpr (requires(MusicDownloadManager* m) { m->getDownloadedSongs(); }) {
+            if (auto* downloaded = mdm->getDownloadedSongs()) {
+                for (auto* obj : CCArrayExt<CCObject*>(downloaded)) {
+                    extractSongInfoObject(list, obj);
+                }
+            }
+        }
+        if constexpr (requires(MusicDownloadManager* m) { m->m_songIDDict; }) {
+            if (mdm->m_songIDDict) {
+                CCDictElement* el = nullptr;
+                CCDICT_FOREACH(mdm->m_songIDDict, el) {
+                    extractSongInfoObject(list, el->getObject());
+                }
             }
         }
     }
 
-    // Ensure the level's currently active custom/library song is always present in the list
-    if (currentSongID > 0) {
-        bool found = false;
-        for (const auto& s : list) {
-            if (s.songID == currentSongID) {
-                found = true;
-                break;
+    // 3. Scan songs used across your saved editor levels
+    if (auto* llm = LocalLevelManager::sharedState()) {
+        if constexpr (requires(LocalLevelManager* l) { l->m_localLevels; }) {
+            if (llm->m_localLevels) {
+                for (auto* lvl : CCArrayExt<GJGameLevel*>(llm->m_localLevels)) {
+                    if (lvl && lvl->m_songID > 0) {
+                        addUniqueSong(list, lvl->m_songID, fmt::format("Saved Level Song #{}", lvl->m_songID), "My Levels");
+                    }
+                }
             }
         }
-        if (!found) {
-            list.insert(list.begin(), {currentSongID, fmt::format("Current Song #{}", currentSongID), "In-Game Library"});
-        }
     }
+
+    // 4. Built-in Library / NCS / Newgrounds favorites so list is always populated
+    addUniqueSong(list, 701013, "Whats A Future Funk?", "LemKuuja");
+    addUniqueSong(list, 467339, "At the Speed of Light", "Dimrain47");
+    addUniqueSong(list, 574484, "The Seven Seas", "F-777");
+    addUniqueSong(list, 551596, "Classical VIP", "NightKilla");
+    addUniqueSong(list, 10008368, "Mortals", "Warriyo (NCS)");
+    addUniqueSong(list, 10004967, "Spectre", "Alan Walker (NCS)");
 
     return list;
 }
@@ -260,8 +310,6 @@ public:
             objects.push_back({id, x, y, rot, scale, z});
         };
 
-        // Collect enabled ground/surface hazard categories
-        // 0 = Spikes, 1 = Saws, 2 = Gears, 3 = Fire, 4 = Thorns, 5 = Monsters
         std::vector<int> enabledSurfaceHazards;
         if (cfg.hazSpikes) enabledSurfaceHazards.push_back(0);
         if (cfg.hazSaws) enabledSurfaceHazards.push_back(1);
@@ -270,7 +318,6 @@ public:
         if (cfg.hazThorns) enabledSurfaceHazards.push_back(4);
         if (cfg.hazMonsters) enabledSurfaceHazards.push_back(5);
 
-        // Collect enabled aerial/corridor hazard categories (Saws, Gears, Monsters, Spikes)
         std::vector<int> enabledAirHazards;
         if (cfg.hazSaws) enabledAirHazards.push_back(1);
         if (cfg.hazGears) enabledAirHazards.push_back(2);
@@ -293,7 +340,7 @@ public:
                     }
                     break;
                 }
-                case 1: { // Ground/Ceiling Sawblade
+                case 1: { // Sawblade
                     int sawId = (effectiveSkill > 6.5) ? 89 : 98;
                     addObj(sawId, hx, surfaceY + 6.f * dir, 0.f, 0.9f, 4);
                     break;
@@ -376,7 +423,7 @@ public:
         std::discrete_distribution<int> modeDist(profile.modeWeights.begin(), profile.modeWeights.end());
         size_t beatIdx = 0;
         int lastPattern = -1;
-        int currentSection = 0; // 0=Intro, 1=Build, 2=Drop, 3=Break, 4=Climax
+        int currentSection = 0;
         float nextModeSwitchTime = 6.5f;
 
         while (curTime < targetDurationSec) {
@@ -396,7 +443,6 @@ public:
                 beatDelta = std::clamp(beatMap.beatTimesSec[beatIdx + 1] - beatMap.beatTimesSec[beatIdx], 0.25f, 0.75f);
             }
 
-            // Section transitions -> Speed Portals
             if (newSection != currentSection) {
                 currentSection = newSection;
                 int desiredSpeed = 0;
@@ -413,7 +459,6 @@ public:
                 }
             }
 
-            // Gamemode transitions
             if (curTime >= nextModeSwitchTime) {
                 GamemodeType nextMode = static_cast<GamemodeType>(modeDist(rng));
                 if (nextMode == curMode) {
@@ -453,7 +498,6 @@ public:
                 lastPattern = pattern;
 
                 if (pattern == 0) {
-                    // 1. Dynamic Staircase / Floating Island Jump + Optional Gap Hazard
                     float jumpDt = std::max(stepDt, 0.48f);
                     float dx = curSpeed * jumpDt;
                     float dy = (curY < 240.f && unitDist(rng) < 0.65) ? 60.f : -60.f;
@@ -466,7 +510,6 @@ public:
 
                     addStructure(landX - 30.f, landX + deckWidth, landY, false);
 
-                    // Place a low gap saw/gear/monster safely below the jump arc
                     if (!enabledAirHazards.empty() && unitDist(rng) < 0.65) {
                         int airChoice = enabledAirHazards[rng() % enabledAirHazards.size()];
                         float gapX = curX + dx * 0.5f;
@@ -480,7 +523,6 @@ public:
                     curY = landY;
                     curTime += (dx + deckWidth) / curSpeed;
                 } else if (pattern == 1) {
-                    // 2. Jump Pad Launch onto Elevated Tower
                     float padApproach = 90.f;
                     addStructure(curX, curX + padApproach, curY, false);
 
@@ -502,7 +544,6 @@ public:
                     curY = landY;
                     curTime += (padApproach + curSpeed * airDt + 120.f) / curSpeed;
                 } else if (pattern == 2) {
-                    // 3. Multi-Orb Midair Combo
                     float orb1Dt = std::max(stepDt, 0.44f);
                     float orb1X = curX + curSpeed * orb1Dt;
                     float orb1Y = curY + 45.f;
@@ -522,7 +563,6 @@ public:
                     curY = landY;
                     curTime += (curSpeed * (orb1Dt + orb2Dt + 0.48f) + 120.f) / curSpeed;
                 } else {
-                    // 4. Varied Surface Hazard Platform (Uses Your Selected Hazards!)
                     float runDt = std::max(stepDt * 1.4f, 0.78f);
                     float runLen = std::max(240.f, curSpeed * runDt);
                     addStructure(curX, curX + runLen, curY, false);
@@ -535,7 +575,6 @@ public:
                 }
             } else if (curMode == GamemodeType::Ship || curMode == GamemodeType::UFO ||
                        curMode == GamemodeType::Wave || curMode == GamemodeType::Swing) {
-                // Sculpted Flying / Wave Corridor with Selected Corridor Hazards
                 float segLen = 150.f;
                 float waveFreq = (currentSection == 2 || currentSection == 4) ? 0.0032 : 0.0020;
                 float targetY = 225.f + static_cast<float>(std::sin(curX * waveFreq) * 120.f);
@@ -552,7 +591,6 @@ public:
                 addStructure(curX, curX + segLen, floorY, false);
                 addStructure(curX, curX + segLen, ceilY, true);
 
-                // Place selected corridor hazard safely on alternating segments
                 if (!enabledAirHazards.empty() && static_cast<int>(curX / segLen) % 3 == 0) {
                     bool topWall = (static_cast<int>(curX / segLen) % 2 == 0);
                     float wallY = topWall ? ceilY : floorY;
@@ -574,7 +612,6 @@ public:
                 curY = nextY;
                 curTime += segLen / curSpeed;
             } else {
-                // Ball / Spider Dual-Surface Ceiling & Floor Rhythm
                 float spanDt = std::max(stepDt * 1.15f, 0.55f);
                 float spanLen = std::max(180.f, curSpeed * spanDt);
                 float floorY = 105.f;
@@ -638,12 +675,7 @@ protected:
     CCLabelBMFont* m_monsterLabel = nullptr;
 
     void updateSongDisplay() {
-        if (!m_songLabel) return;
-        if (m_librarySongs.empty()) {
-            m_songLabel->setString("Library Song: None Saved (Download in Song Menu)");
-            m_songLabel->limitLabelWidth(290.f, 0.62f, 0.35f);
-            return;
-        }
+        if (!m_songLabel || m_librarySongs.empty()) return;
         const auto& s = m_librarySongs[m_selectedSongIdx];
         auto text = fmt::format("Song ({}/{}): {} - {} (#{})",
             m_selectedSongIdx + 1,
@@ -655,7 +687,6 @@ protected:
         m_songLabel->setString(text.c_str());
         m_songLabel->limitLabelWidth(290.f, 0.64f, 0.35f);
 
-        // Apply chosen in-game library song directly to the current level
         if (m_editorUI && m_editorUI->m_editorLayer && m_editorUI->m_editorLayer->m_levelSettings) {
             m_editorUI->m_editorLayer->m_levelSettings->m_songID = s.songID;
             m_editorUI->m_editorLayer->m_levelSettings->m_audioTrack = 0;
@@ -667,7 +698,7 @@ protected:
             return false;
         }
         m_editorUI = editorUI;
-        this->setTitle("Smart Gameplay Generator v3.0");
+        this->setTitle("Smart Gameplay Generator v3.1");
 
         auto profile = GameplayProfile::load();
         int currentSongID = (editorUI && editorUI->m_editorLayer && editorUI->m_editorLayer->m_levelSettings)
@@ -686,7 +717,6 @@ protected:
         auto winSize = m_mainLayer->getContentSize();
         float cx = winSize.width / 2.f;
 
-        // Telemetry & Beat Sync Status
         std::string syncInfo = beatMap.fromGuidelines
             ? fmt::format("{} Beat Lines Synced", beatMap.beatTimesSec.size())
             : "BPM Preset Sync";
@@ -702,7 +732,6 @@ protected:
         statsLabel->setPosition({cx, winSize.height - 52.f});
         m_mainLayer->addChild(statsLabel);
 
-        // In-Game Music Library / Saved Song Selector Row
         auto prevSpr = ButtonSprite::create("<", "goldFont.fnt", "GJ_button_04.png", 0.7f);
         prevSpr->setScale(0.55f);
         auto prevBtn = CCMenuItemSpriteExtra::create(prevSpr, this, menu_selector(SmartGenPopup::onPrevSong));
@@ -720,7 +749,6 @@ protected:
         nextBtn->setPosition({cx + 172.f, winSize.height - 84.f});
         m_buttonMenu->addChild(nextBtn);
 
-        // Core Settings 2x2 Grid
         auto decoSpr = ButtonSprite::create("Style: With Deco", "goldFont.fnt", "GJ_button_01.png", 0.7f);
         decoSpr->setScale(0.58f);
         m_decoLabel = decoSpr->m_label;
@@ -749,7 +777,6 @@ protected:
         bpmBtn->setPosition({cx + 95.f, winSize.height - 158.f});
         m_buttonMenu->addChild(bpmBtn);
 
-        // Selectable Hazards Header & 6 Toggle Buttons (2x3 Grid)
         auto hazHeader = CCLabelBMFont::create("Choose Hazards (Tap to Toggle):", "chatFont.fnt");
         hazHeader->setScale(0.65f);
         hazHeader->setPosition({cx, winSize.height - 188.f});
@@ -772,7 +799,6 @@ protected:
         makeHazBtn("Thorns: ON", cx, winSize.height - 246.f, menu_selector(SmartGenPopup::onToggleThorns), m_thornLabel);
         makeHazBtn("Monsters: ON", cx + 130.f, winSize.height - 246.f, menu_selector(SmartGenPopup::onToggleMonsters), m_monsterLabel);
 
-        // Generate Action Button
         auto genSpr = ButtonSprite::create("Generate Level", "goldFont.fnt", "GJ_button_01.png", 0.85f);
         genSpr->setScale(0.76f);
         auto genBtn = CCMenuItemSpriteExtra::create(genSpr, this, menu_selector(SmartGenPopup::onGenerate));
