@@ -1,4 +1,8 @@
 #include <Geode/Geode.hpp>
+#include <Geode/binding/GJGameLevel.hpp>
+#include <Geode/binding/LocalLevelManager.hpp>
+#include <Geode/binding/MusicDownloadManager.hpp>
+#include <Geode/binding/SongInfoObject.hpp>
 #include <Geode/modify/EditorUI.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PlayerObject.hpp>
@@ -129,18 +133,9 @@ void addUniqueSong(std::vector<LibrarySongEntry>& list, int songID, std::string 
 void extractSongInfoObject(std::vector<LibrarySongEntry>& list, CCObject* rawObj) {
     auto* songObj = typeinfo_cast<SongInfoObject*>(rawObj);
     if (!songObj) return;
-    int id = 0;
-    std::string title;
-    std::string artist;
-    if constexpr (requires(SongInfoObject* s) { s->m_songID; }) {
-        id = songObj->m_songID;
-    }
-    if constexpr (requires(SongInfoObject* s) { s->m_songName; }) {
-        title = std::string(songObj->m_songName);
-    }
-    if constexpr (requires(SongInfoObject* s) { s->m_artistName; }) {
-        artist = std::string(songObj->m_artistName);
-    }
+    int id = songObj->m_songID;
+    std::string title = std::string(songObj->m_songName);
+    std::string artist = std::string(songObj->m_artistName);
     addUniqueSong(list, id, std::move(title), std::move(artist));
 }
 
@@ -173,12 +168,10 @@ std::vector<LibrarySongEntry> fetchInGameLibrarySongs(int currentSongID) {
 
     // 3. Scan songs used across your saved editor levels
     if (auto* llm = LocalLevelManager::sharedState()) {
-        if constexpr (requires(LocalLevelManager* l) { l->m_localLevels; }) {
-            if (llm->m_localLevels) {
-                for (auto* lvl : CCArrayExt<GJGameLevel*>(llm->m_localLevels)) {
-                    if (lvl && lvl->m_songID > 0) {
-                        addUniqueSong(list, lvl->m_songID, fmt::format("Saved Level Song #{}", lvl->m_songID), "My Levels");
-                    }
+        if (llm->m_localLevels) {
+            for (auto* lvl : CCArrayExt<GJGameLevel*>(llm->m_localLevels)) {
+                if (lvl && lvl->m_songID > 0) {
+                    addUniqueSong(list, lvl->m_songID, fmt::format("Saved Level Song #{}", lvl->m_songID), "My Levels");
                 }
             }
         }
@@ -698,7 +691,7 @@ protected:
             return false;
         }
         m_editorUI = editorUI;
-        this->setTitle("Smart Gameplay Generator v3.1");
+        this->setTitle("Smart Gameplay Generator v3.2");
 
         auto profile = GameplayProfile::load();
         int currentSongID = (editorUI && editorUI->m_editorLayer && editorUI->m_editorLayer->m_levelSettings)
