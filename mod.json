@@ -1,0 +1,17 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"win": "2.2091",
+		"android": "2.2091",
+		"mac": "2.2091",
+		"ios": "2.2091"
+	},
+	"id": "yourname.my-editor-mod",
+	"name": "My Editor Mod",
+	"version": "v1.0.0",
+	"developer": "YourName",
+	"description": "Custom editor tools for Geometry Dash 2.2091.",
+	"dependencies": {
+		"geode.node-ids": ">=v1.25.1"
+	}
+}
